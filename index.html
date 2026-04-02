@@ -1,0 +1,1152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>每日口才训练</title>
+  <meta name="theme-color" content="#0d9488" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="口才训练" />
+  <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%230d9488'/%3E%3Ctext y='.9em' font-size='72' x='12'%3E📖%3C/text%3E%3C/svg%3E" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
+  <style>
+    * { -webkit-tap-highlight-color: transparent; box-sizing: border-box; }
+    body { background: #f3f4f6; margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif; }
+    .spin { animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .fade-in { animation: fadeIn 0.3s ease-out; }
+    @keyframes fadeIn { from{opacity:0;transform:translateY(6px)} to{opacity:1;transform:translateY(0)} }
+    .dots::after { content:''; animation: dotsAnim 1.2s steps(4,end) infinite; }
+    @keyframes dotsAnim { 0%{content:''} 25%{content:'.'} 50%{content:'..'} 75%{content:'...'} }
+    @keyframes wave { 0%,100%{transform:scaleY(0.3)} 50%{transform:scaleY(1)} }
+    .rec-dot { animation: recBlink 1s ease-in-out infinite; }
+    @keyframes recBlink { 0%,100%{opacity:1} 50%{opacity:0.3} }
+    input[type="time"]::-webkit-calendar-picker-indicator { opacity: 0.4; }
+    ::-webkit-scrollbar { width: 3px; }
+    ::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 2px; }
+    audio { border-radius: 8px; }
+    audio::-webkit-media-controls-panel { background: #f3f4f6; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect, useRef, useCallback } = React;
+
+    // ═══════════════════════════════════════════
+    //  CONSTANTS & HELPERS
+    // ═══════════════════════════════════════════
+    const STORAGE = {
+      CONTENT:    'oqt_content',
+      CHECKINS:   'oqt_checkins',
+      SETTINGS:   'oqt_settings',
+      REC_META:   'oqt_rec_meta',
+      EMAIL_SENT: 'oqt_email_sent',
+    };
+
+    const DEFAULT_SETTINGS = {
+      apiKey:         'sk-d3af33cccc10481bb49819d859a56059',
+      reminderTime:   '07:00',
+      reminderEnabled: false,
+      email:          '',
+      emailJs:        { publicKey: '', serviceId: '', templateId: '' },
+    };
+
+    const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+    const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+
+    const getToday = () => new Date().toISOString().split('T')[0];
+    const fmtDate = (s) => {
+      const d = new Date(s + 'T00:00:00');
+      return `${d.getFullYear()}年${d.getMonth()+1}月${d.getDate()}日 周${'日一二三四五六'[d.getDay()]}`;
+    };
+    const fmtSecs = s => s >= 60 ? `${Math.floor(s/60)}分${s%60}秒` : `${s}秒`;
+    const fmtTimer = s => `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;
+
+    const calcStreak = (checkIns) => {
+      const today = getToday();
+      const todayDone = checkIns[today] && (checkIns[today].a || checkIns[today].b || checkIns[today].c);
+      let streak = 0;
+      for (let i = todayDone ? 0 : 1; i < 400; i++) {
+        const d = new Date(); d.setDate(d.getDate() - i);
+        const ds = d.toISOString().split('T')[0];
+        const c = checkIns[ds];
+        if (c && (c.a || c.b || c.c)) streak++;
+        else break;
+      }
+      return streak;
+    };
+
+    // ═══════════════════════════════════════════
+    //  INDEXEDDB — audio recording storage
+    // ═══════════════════════════════════════════
+    const DB = {
+      _db: null,
+      open() {
+        if (this._db) return Promise.resolve(this._db);
+        return new Promise((res, rej) => {
+          const req = indexedDB.open('oqt_db', 1);
+          req.onupgradeneeded = e => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains('recs'))
+              db.createObjectStore('recs', { keyPath: 'id', autoIncrement: true });
+          };
+          req.onsuccess = e => { this._db = e.target.result; res(this._db); };
+          req.onerror = e => rej(e.target.error);
+        });
+      },
+      async add(data) {
+        const db = await this.open();
+        return new Promise((res, rej) => {
+          const req = db.transaction('recs', 'readwrite').objectStore('recs').add(data);
+          req.onsuccess = e => res(e.target.result);
+          req.onerror = e => rej(e.target.error);
+        });
+      },
+      async get(id) {
+        const db = await this.open();
+        return new Promise((res, rej) => {
+          const req = db.transaction('recs', 'readonly').objectStore('recs').get(id);
+          req.onsuccess = e => res(e.target.result);
+          req.onerror = e => rej(e.target.error);
+        });
+      },
+      async del(id) {
+        const db = await this.open();
+        return new Promise((res, rej) => {
+          const req = db.transaction('recs', 'readwrite').objectStore('recs').delete(id);
+          req.onsuccess = () => res();
+          req.onerror = e => rej(e.target.error);
+        });
+      },
+      async getAll() {
+        const db = await this.open();
+        return new Promise((res, rej) => {
+          const req = db.transaction('recs', 'readonly').objectStore('recs').getAll();
+          req.onsuccess = e => res(e.target.result);
+          req.onerror = e => rej(e.target.error);
+        });
+      },
+    };
+
+    // ═══════════════════════════════════════════
+    //  DEEPSEEK API
+    // ═══════════════════════════════════════════
+    async function generateContent(apiKey, date) {
+      const prompt = `你是一个专业的口才训练助手。今天是${date}，请为用户生成一套完整的口才训练材料。要求朗读文本优美有文学性（参考朱自清、林清玄风格）200-300字，故事有情节转折300-400字，话题贴近当代生活。请严格按照下方JSON格式返回，不要包含任何代码块标记，直接输出JSON对象：
+{"moduleA":{"title":"篇目标题","text":"200-300字优美文本","guidance":["朗读建议一","朗读建议二","朗读建议三"]},"moduleB":{"title":"故事标题","story":"300-400字故事","keywords":["词1","词2","词3","词4","词5"],"guidance":"复述引导语"},"moduleC":{"topic":"今日话题","background":"100字背景","proView":"支持方启动句","conView":"质疑方启动句"}}`;
+      const res = await fetch('https://api.deepseek.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
+        body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: prompt }], temperature: 0.85, max_tokens: 2000 }),
+      });
+      if (!res.ok) { const e = await res.json().catch(()=>({})); throw new Error(e.error?.message || `请求失败(${res.status})`); }
+      const data = await res.json();
+      let raw = (data.choices?.[0]?.message?.content || '').trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```\s*$/i,'').trim();
+      return { date, ...JSON.parse(raw) };
+    }
+
+    // ═══════════════════════════════════════════
+    //  EMAILJS
+    // ═══════════════════════════════════════════
+    async function sendReminderEmail(settings, streak, content) {
+      const ej = settings.emailJs;
+      if (!ej?.publicKey || !ej?.serviceId || !ej?.templateId || !settings.email) return;
+      window.emailjs.init({ publicKey: ej.publicKey });
+      await window.emailjs.send(ej.serviceId, ej.templateId, {
+        to_email:  settings.email,
+        streak:    streak,
+        date:      fmtDate(getToday()),
+        title_a:   content?.moduleA?.title  || '（待生成）',
+        title_b:   content?.moduleB?.title  || '（待生成）',
+        title_c:   content?.moduleC?.topic  || '（待生成）',
+        app_link:  window.location.href,
+      });
+    }
+
+    // ═══════════════════════════════════════════
+    //  ICONS
+    // ═══════════════════════════════════════════
+    const Ic = {
+      Book:    ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-5 h-5"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>,
+      Chat:    ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-5 h-5"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>,
+      Mic:     ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-5 h-5"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>,
+      Check:   ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" className="w-4 h-4"><polyline points="20 6 9 17 4 12"/></svg>,
+      Up:      ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className="w-4 h-4"><polyline points="18 15 12 9 6 15"/></svg>,
+      Down:    ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className="w-4 h-4"><polyline points="6 9 12 15 18 9"/></svg>,
+      Flame:   ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-5 h-5"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>,
+      Refresh: ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-4 h-4"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>,
+      Cal:     ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-6 h-6"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>,
+      Home:    ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-6 h-6"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>,
+      Gear:    ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-6 h-6"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>,
+      Eye:     ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-4 h-4"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>,
+      EyeOff:  ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-4 h-4"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>,
+      Bell:    ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-5 h-5"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>,
+      Mail:    ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-5 h-5"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>,
+      Download:()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-4 h-4"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>,
+      Compare: ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-4 h-4"><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20v-6"/></svg>,
+      Trash:   ()=><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-4 h-4"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>,
+    };
+
+    // ═══════════════════════════════════════════
+    //  SAVED RECORDING PLAYBACK VIEW
+    // ═══════════════════════════════════════════
+    function SavedRecordingView({ meta, onDelete, onRedo }) {
+      const [url, setUrl] = useState(null);
+      const [showText, setShowText] = useState(false);
+      const loadAudio = async () => {
+        if (url) return;
+        try { const r = await DB.get(meta.id); if (r?.blob) setUrl(URL.createObjectURL(r.blob)); }
+        catch {}
+      };
+      return (
+        <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3">
+          <div className="flex items-center justify-between mb-1.5">
+            <span className="text-[12px] text-emerald-700 font-medium">🎙 已录音 · {fmtSecs(meta.duration)}</span>
+            <div className="flex gap-3">
+              <button onClick={onRedo} className="text-[11px] text-gray-400 hover:text-gray-600">重录</button>
+              <button onClick={onDelete} className="text-[11px] text-red-400 hover:text-red-600">删除</button>
+            </div>
+          </div>
+          {!url
+            ? <button onClick={loadAudio} className="text-[13px] text-teal-600 hover:underline">▶ 点击加载并回放</button>
+            : <audio controls src={url} className="w-full" style={{height:'32px'}} />
+          }
+          {meta.transcript && (
+            <div className="mt-1.5">
+              <button onClick={() => setShowText(v=>!v)} className="text-[11px] text-gray-400 hover:text-gray-600">
+                {showText ? '▲ 收起' : '▼ 展开转写文字'}
+              </button>
+              {showText && <p className="text-[12px] text-gray-600 mt-1 leading-relaxed bg-white rounded-lg p-2 border border-emerald-100">{meta.transcript}</p>}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ═══════════════════════════════════════════
+    //  RECORDING WIDGET
+    // ═══════════════════════════════════════════
+    function RecordingWidget({ date, moduleId }) {
+      const accent = { a:'#0d9488', b:'#2563eb', c:'#7c3aed' }[moduleId] || '#0d9488';
+      const [phase, setPhase] = useState('idle'); // idle | recording | stopped | saving
+      const [secs, setSecs] = useState(0);
+      const [liveText, setLiveText] = useState('');
+      const [transcript, setTranscript] = useState('');
+      const [audioUrl, setAudioUrl] = useState(null);
+      const [meta, setMeta] = useState(() => (load(STORAGE.REC_META, {})[date] || {})[moduleId] || null);
+
+      const mrRef = useRef(null);
+      const chunksRef = useRef([]);
+      const timerRef = useRef(null);
+      const recogRef = useRef(null);
+      const blobRef = useRef(null);
+      const activeRef = useRef(false);
+      const finalTextRef = useRef(''); // always holds latest final transcript
+
+      // Cleanup on unmount
+      useEffect(() => {
+        return () => {
+          activeRef.current = false;
+          clearInterval(timerRef.current);
+          try { recogRef.current?.abort(); } catch {}
+          try { if (mrRef.current?.state === 'recording') mrRef.current.stop(); } catch {}
+        };
+      }, []);
+
+      const startRec = async () => {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm'
+            : MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4'
+            : 'audio/ogg';
+          const mr = new MediaRecorder(stream, { mimeType });
+          mrRef.current = mr;
+          chunksRef.current = [];
+          activeRef.current = true;
+
+          mr.ondataavailable = e => { if (e.data.size > 0) chunksRef.current.push(e.data); };
+          mr.onstop = () => {
+            const blob = new Blob(chunksRef.current, { type: mimeType });
+            blobRef.current = blob;
+            setAudioUrl(URL.createObjectURL(blob));
+            stream.getTracks().forEach(t => t.stop());
+            setPhase('stopped');
+          };
+          mr.start(250);
+          setPhase('recording');
+          setSecs(0);
+          setLiveText('');
+          finalTextRef.current = '';
+          timerRef.current = setInterval(() => setSecs(s => s + 1), 1000);
+
+          // Speech Recognition (with iOS fallback)
+          const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+          if (SR) {
+            const r = new SR();
+            r.lang = 'zh-CN'; r.continuous = true; r.interimResults = true;
+            recogRef.current = r;
+            r.onresult = e => {
+              let interim = '';
+              for (let i = e.resultIndex; i < e.results.length; i++) {
+                if (e.results[i].isFinal) finalTextRef.current += e.results[i][0].transcript;
+                else interim = e.results[i][0].transcript;
+              }
+              setLiveText(finalTextRef.current + interim);
+            };
+            r.onend = () => { if (activeRef.current) { try { r.start(); } catch {} } };
+            r.onerror = () => {};
+            try { r.start(); } catch {}
+          }
+        } catch(e) {
+          alert('无法访问麦克风，请在浏览器地址栏允许麦克风权限。');
+        }
+      };
+
+      const stopRec = () => {
+        activeRef.current = false;
+        clearInterval(timerRef.current);
+        try { recogRef.current?.abort(); } catch {}
+        // Use ref (always current) instead of potentially-stale state
+        setTranscript(finalTextRef.current || liveText);
+        mrRef.current?.stop();
+      };
+
+      const saveRec = async () => {
+        if (!blobRef.current) return;
+        if (blobRef.current.size > 10 * 1024 * 1024) {
+          if (!confirm('录音文件超过10MB，确定保存吗？')) return;
+        }
+        setPhase('saving');
+        try {
+          const oldMeta = (load(STORAGE.REC_META, {})[date] || {})[moduleId];
+          if (oldMeta?.id) { try { await DB.del(oldMeta.id); } catch {} }
+          const id = await DB.add({ date, module: moduleId, blob: blobRef.current, duration: secs, transcript, createdAt: Date.now() });
+          const allMeta = load(STORAGE.REC_META, {});
+          if (!allMeta[date]) allMeta[date] = {};
+          const m = { id, duration: secs, transcript, savedAt: Date.now() };
+          allMeta[date][moduleId] = m;
+          save(STORAGE.REC_META, allMeta);
+          setMeta(m);
+          setPhase('saved');
+        } catch(e) {
+          alert('保存录音失败：' + e.message);
+          setPhase('stopped');
+        }
+      };
+
+      const deleteRec = async () => {
+        if (!confirm('确定删除这段录音？')) return;
+        try { if (meta?.id) await DB.del(meta.id); } catch {}
+        const allMeta = load(STORAGE.REC_META, {});
+        if (allMeta[date]) delete allMeta[date][moduleId];
+        save(STORAGE.REC_META, allMeta);
+        setMeta(null); setPhase('idle'); setAudioUrl(null); setTranscript(''); setLiveText(''); setSecs(0); blobRef.current = null;
+      };
+
+      // Show saved view if there's a saved recording and not actively recording
+      if (meta && phase !== 'recording' && phase !== 'stopped' && phase !== 'saving') {
+        return <SavedRecordingView meta={meta} onDelete={deleteRec} onRedo={() => { setMeta(null); setPhase('idle'); }} />;
+      }
+
+      return (
+        <div className="mt-3 rounded-xl border border-gray-200 bg-gray-50 p-3">
+          {phase === 'idle' && (
+            <button onClick={startRec} className="flex items-center gap-2 text-[13px] text-gray-500 hover:text-gray-700 transition-colors w-full">
+              <span className="w-7 h-7 rounded-full bg-red-500 flex items-center justify-center text-white shrink-0 text-[10px]">●</span>
+              <span>录音练习</span>
+              <span className="ml-auto text-[11px] text-gray-300">可选</span>
+            </button>
+          )}
+
+          {phase === 'recording' && (
+            <div>
+              <div className="flex items-center gap-3 mb-2">
+                <button onClick={stopRec} className="w-7 h-7 rounded bg-red-500 flex items-center justify-center text-white text-[10px] active:scale-90 shrink-0">■</button>
+                <div className="flex items-end gap-0.5 flex-1 h-5">
+                  {[0.5,0.8,0.6,1,0.7,0.9,0.4,0.8,0.6,0.5].map((h,i) => (
+                    <div key={i} className="flex-1 rounded-t bg-red-400"
+                      style={{ height:`${h*100}%`, transformOrigin:'bottom', animation:`wave ${0.4+i*0.08}s ease-in-out infinite`, animationDelay:`${i*0.05}s` }} />
+                  ))}
+                </div>
+                <span className="font-mono text-red-500 text-[13px] shrink-0">{fmtTimer(secs)}</span>
+                <span className="w-2 h-2 bg-red-500 rounded-full rec-dot shrink-0" />
+              </div>
+              {liveText
+                ? <p className="text-[12px] text-gray-500 bg-white rounded-lg p-2 border border-gray-100 leading-relaxed">{liveText}<span className="inline-block w-0.5 h-3 bg-gray-400 ml-0.5 animate-pulse" /></p>
+                : <p className="text-[11px] text-gray-300 text-center py-0.5">请大声朗读，将自动转写文字…</p>
+              }
+            </div>
+          )}
+
+          {phase === 'stopped' && (
+            <div>
+              {audioUrl && <audio controls src={audioUrl} className="w-full mb-2" style={{height:'36px'}} />}
+              <div className="mb-2">
+                <p className="text-[11px] text-gray-400 mb-1">{transcript ? '📝 语音转写结果（可编辑）' : '📝 练习笔记（选填）'}</p>
+                <textarea value={transcript} onChange={e=>setTranscript(e.target.value)}
+                  placeholder="记录练习心得…" rows={2}
+                  className="w-full text-[13px] text-gray-700 border border-gray-200 rounded-lg p-2 focus:outline-none focus:ring-1 resize-none bg-white"
+                  style={{'--tw-ring-color': accent}} />
+              </div>
+              <div className="flex gap-2">
+                <button onClick={saveRec} className="flex-1 text-white text-[13px] py-2 rounded-lg font-medium active:scale-95 transition-all" style={{background: accent}}>保存录音</button>
+                <button onClick={() => { setPhase('idle'); setAudioUrl(null); setTranscript(''); setLiveText(''); setSecs(0); blobRef.current=null; }}
+                  className="px-3 bg-gray-100 text-gray-500 text-[13px] py-2 rounded-lg">重录</button>
+              </div>
+            </div>
+          )}
+
+          {phase === 'saving' && <p className="text-[13px] text-gray-400 text-center py-2">保存中<span className="dots" /></p>}
+        </div>
+      );
+    }
+
+    // ═══════════════════════════════════════════
+    //  MODULE CARD (with recording)
+    // ═══════════════════════════════════════════
+    const MODULE_STYLE = {
+      a: { accent:'#0d9488', light:'#f0fdfa', border:'#99f6e4', btn:'#0d9488', btnH:'#0f766e' },
+      b: { accent:'#2563eb', light:'#eff6ff', border:'#bfdbfe', btn:'#2563eb', btnH:'#1d4ed8' },
+      c: { accent:'#7c3aed', light:'#faf5ff', border:'#ddd6fe', btn:'#7c3aed', btnH:'#6d28d9' },
+    };
+
+    function ModuleCard({ id, title, icon, isChecked, onCheckIn, date, children }) {
+      const [open, setOpen] = useState(true);
+      const s = MODULE_STYLE[id];
+      return (
+        <div className="rounded-2xl overflow-hidden shadow-sm mb-4 fade-in" style={{ border:`1.5px solid ${s.border}`, background:s.light }}>
+          <button className="w-full text-white px-4 py-3.5 flex items-center justify-between text-left" style={{ background:s.accent }}
+            onClick={() => setOpen(v=>!v)}>
+            <div className="flex items-center gap-2 font-semibold text-[15px]">{icon}{title}</div>
+            <div className="flex items-center gap-2 shrink-0">
+              {isChecked && <span className="bg-white/25 text-white text-[11px] px-2 py-0.5 rounded-full flex items-center gap-1"><Ic.Check />已完成</span>}
+              {open ? <Ic.Up /> : <Ic.Down />}
+            </div>
+          </button>
+          {open && (
+            <div className="p-4">
+              {children}
+              <RecordingWidget date={date} moduleId={id} />
+              <button onClick={onCheckIn} disabled={isChecked}
+                className={`mt-3 w-full py-3 rounded-xl font-semibold text-[14px] transition-all flex items-center justify-center gap-2 text-white ${isChecked ? 'cursor-default' : 'active:scale-95'}`}
+                style={{ background: isChecked ? '#10b981' : s.btn }}>
+                {isChecked ? <><Ic.Check />今日已打卡 ✓</> : '练习完成，打卡！'}
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ═══════════════════════════════════════════
+    //  HOME PAGE
+    // ═══════════════════════════════════════════
+    function HomePage({ checkIns, setCheckIns, streak }) {
+      const today = getToday();
+      const [content, setContent] = useState(() => load(STORAGE.CONTENT, {})[today] || null);
+      const [loading, setLoading] = useState(false);
+      const [error, setError] = useState('');
+      const ci = checkIns[today] || {};
+      const doneCount = [ci.a, ci.b, ci.c].filter(Boolean).length;
+      const allDone = doneCount === 3;
+
+      const handleGenerate = async () => {
+        const s = load(STORAGE.SETTINGS, DEFAULT_SETTINGS);
+        if (!s.apiKey) { setError('请先在【设置】页面填入 DeepSeek API Key'); return; }
+        setLoading(true); setError('');
+        try {
+          const c = await generateContent(s.apiKey, today);
+          const all = load(STORAGE.CONTENT, {}); all[today] = c; save(STORAGE.CONTENT, all);
+          setContent(c);
+        } catch(e) { setError(`生成失败：${e.message}`); }
+        finally { setLoading(false); }
+      };
+
+      const checkin = (mod) => {
+        const updated = { ...checkIns, [today]: { ...ci, [mod]: true } };
+        setCheckIns(updated); save(STORAGE.CHECKINS, updated);
+      };
+
+      const streakText = streak === 0 ? '开始今天的第一次训练吧！'
+        : streak % 7 === 0 ? `🏆 已连续坚持 ${streak/7} 周，厉害！`
+        : `再坚持 ${7 - streak%7} 天完成第 ${Math.floor(streak/7)+1} 周！`;
+
+      return (
+        <div className="px-4 pt-5 pb-28">
+          <div className="mb-5">
+            <h1 className="text-[22px] font-bold text-gray-800 leading-tight">每日口才训练</h1>
+            <p className="text-gray-400 text-[13px] mt-0.5">{fmtDate(today)}</p>
+          </div>
+
+          {/* Streak Banner */}
+          <div className="rounded-2xl p-4 mb-4 text-white relative overflow-hidden" style={{background:'linear-gradient(135deg,#064e3b 0%,#0d9488 100%)'}}>
+            <div className="relative z-10">
+              <div className="flex items-center gap-1.5 mb-0.5"><Ic.Flame /><span className="font-bold text-[17px]">连续训练 {streak} 天</span></div>
+              <p className="text-emerald-200 text-[12px]">{streakText}</p>
+            </div>
+            <div className="absolute right-3 top-1/2 -translate-y-1/2 text-[72px] font-black opacity-[0.08] select-none leading-none">{streak}</div>
+          </div>
+
+          {/* Progress */}
+          <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 mb-5">
+            <div className="flex justify-between text-[13px] mb-2">
+              <span className="text-gray-600 font-medium">今日完成进度</span>
+              <span className="font-bold" style={{color: allDone ? '#059669' : '#374151'}}>{doneCount} / 3 模块</span>
+            </div>
+            <div className="bg-gray-100 rounded-full h-2 mb-3 overflow-hidden">
+              <div className="h-2 rounded-full transition-all duration-700" style={{width:`${(doneCount/3)*100}%`, background:'linear-gradient(90deg,#059669,#0d9488)'}} />
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {[['a','📖 朗读'],['b','📚 复述'],['c','🎤 话题']].map(([k,l]) => (
+                <div key={k} className="text-center py-1.5 rounded-lg text-[12px] font-medium transition-all"
+                  style={ci[k] ? {background:'#ecfdf5',color:'#065f46'} : {background:'#f9fafb',color:'#9ca3af'}}>
+                  {ci[k] ? '✓ ' : ''}{l}
+                </div>
+              ))}
+            </div>
+            {allDone && <div className="mt-3 text-center text-[13px] text-emerald-600 font-semibold fade-in">🎉 今日三项全部完成，太棒了！</div>}
+          </div>
+
+          {!content && !loading && (
+            <div className="text-center py-10 fade-in">
+              <div className="text-[56px] mb-4">📖</div>
+              <p className="text-gray-500 text-[15px] mb-1">今日训练材料还未生成</p>
+              <p className="text-gray-300 text-[12px] mb-7">由 DeepSeek AI 实时创作，每天内容不同</p>
+              <button onClick={handleGenerate} className="bg-teal-600 text-white px-8 py-3.5 rounded-2xl font-semibold text-[15px] shadow-lg active:scale-95 transition-all hover:bg-teal-700">
+                ✨ 生成今日训练材料
+              </button>
+            </div>
+          )}
+
+          {loading && (
+            <div className="fade-in">
+              <div className="text-center mb-5 py-2">
+                <div className="inline-block w-8 h-8 border-teal-600 rounded-full spin" style={{border:'3px solid #e5e7eb', borderTopColor:'#0d9488'}} />
+                <p className="text-gray-400 text-[13px] mt-2">AI 正在创作今日内容<span className="dots" /></p>
+              </div>
+              {[0,1,2].map(i=>(
+                <div key={i} className="rounded-2xl bg-gray-100 p-4 mb-4 animate-pulse">
+                  <div className="h-4 bg-gray-200 rounded w-1/3 mb-3"/><div className="h-3 bg-gray-200 rounded mb-2"/><div className="h-3 bg-gray-200 rounded w-5/6 mb-2"/><div className="h-3 bg-gray-200 rounded w-4/6"/>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {error && <div className="bg-red-50 border border-red-200 text-red-600 rounded-xl p-3.5 mb-4 text-[13px] fade-in">⚠️ {error}</div>}
+
+          {content && !loading && (
+            <div className="fade-in">
+              {/* Module A */}
+              <ModuleCard id="a" title="模块 A · 朗读训练" icon={<Ic.Book />} isChecked={ci.a} onCheckIn={()=>checkin('a')} date={today}>
+                <h3 className="font-bold text-gray-800 text-[15px] mb-3">《{content.moduleA?.title}》</h3>
+                <p className="text-gray-700 text-[14px] leading-relaxed mb-4 whitespace-pre-line">{content.moduleA?.text}</p>
+                <div className="rounded-xl p-3.5" style={{background:'#f0fdfa'}}>
+                  <p className="font-semibold text-[12px] mb-2" style={{color:'#0f766e'}}>📢 朗读指导</p>
+                  {(content.moduleA?.guidance||[]).map((g,i)=><p key={i} className="text-[13px] mb-1.5 leading-snug" style={{color:'#134e4a'}}>• {g}</p>)}
+                </div>
+              </ModuleCard>
+
+              {/* Module B */}
+              <ModuleCard id="b" title="模块 B · 故事复述" icon={<Ic.Chat />} isChecked={ci.b} onCheckIn={()=>checkin('b')} date={today}>
+                <h3 className="font-bold text-gray-800 text-[15px] mb-3">《{content.moduleB?.title}》</h3>
+                <p className="text-gray-700 text-[14px] leading-relaxed mb-4 whitespace-pre-line">{content.moduleB?.story}</p>
+                <div className="rounded-xl p-3.5 mb-3" style={{background:'#eff6ff'}}>
+                  <p className="font-semibold text-[12px] mb-2" style={{color:'#1e40af'}}>🔑 关键词提示</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(content.moduleB?.keywords||[]).map((kw,i)=><span key={i} className="text-[12px] px-2.5 py-1 rounded-full font-medium" style={{background:'#dbeafe',color:'#1d4ed8'}}>{kw}</span>)}
+                  </div>
+                </div>
+                <div className="rounded-xl p-3.5" style={{background:'#eff6ff'}}>
+                  <p className="font-semibold text-[12px] mb-1.5" style={{color:'#1e40af'}}>💬 复述练习提示</p>
+                  <p className="text-[13px]" style={{color:'#1e3a8a'}}>{content.moduleB?.guidance}</p>
+                </div>
+              </ModuleCard>
+
+              {/* Module C */}
+              <ModuleCard id="c" title="模块 C · 话题表达" icon={<Ic.Mic />} isChecked={ci.c} onCheckIn={()=>checkin('c')} date={today}>
+                <div className="mb-4">
+                  <h3 className="font-bold text-gray-800 text-[15px]">今日话题：{content.moduleC?.topic}</h3>
+                  <p className="text-gray-500 text-[13px] mt-1.5 leading-relaxed">{content.moduleC?.background}</p>
+                </div>
+                <div className="rounded-xl p-3.5 mb-3" style={{background:'#faf5ff'}}>
+                  <p className="font-semibold text-[12px] mb-2" style={{color:'#6b21a8'}}>📐 表达框架</p>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {['观点','理由','案例','总结'].map((s,i,a)=>(
+                      <span key={i} className="flex items-center gap-1">
+                        <span className="text-[12px] px-2 py-0.5 rounded font-medium" style={{background:'#e9d5ff',color:'#6b21a8'}}>{s}</span>
+                        {i<a.length-1 && <span style={{color:'#a855f7'}} className="text-[11px]">→</span>}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="rounded-xl p-3.5" style={{background:'#faf5ff'}}>
+                  <p className="font-semibold text-[12px] mb-2.5" style={{color:'#6b21a8'}}>💡 思维启动句</p>
+                  <div className="mb-2.5 pl-2 border-l-2 border-green-400">
+                    <p className="text-[11px] font-semibold text-green-700 mb-0.5">支持方观点</p>
+                    <p className="text-[13px] text-gray-700">{content.moduleC?.proView}</p>
+                  </div>
+                  <div className="pl-2 border-l-2 border-red-400">
+                    <p className="text-[11px] font-semibold text-red-600 mb-0.5">质疑方观点</p>
+                    <p className="text-[13px] text-gray-700">{content.moduleC?.conView}</p>
+                  </div>
+                </div>
+              </ModuleCard>
+
+              <button onClick={handleGenerate} className="w-full flex items-center justify-center gap-1.5 text-gray-400 text-[12px] py-3 hover:text-gray-600 transition-colors">
+                <Ic.Refresh /> 对内容不满意？重新生成
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ═══════════════════════════════════════════
+    //  HISTORY PAGE
+    // ═══════════════════════════════════════════
+    function HistoryPage({ checkIns }) {
+      const [subTab, setSubTab] = useState('stats');
+      const [selDate, setSelDate] = useState(null);
+      const [compareA, setCompareA] = useState('');
+      const [compareB, setCompareB] = useState('');
+      const today = getToday();
+      const recMeta = load(STORAGE.REC_META, {});
+
+      const days = Array.from({length:35}, (_,i) => {
+        const d = new Date(); d.setDate(d.getDate() - (34-i));
+        return d.toISOString().split('T')[0];
+      });
+
+      const ciStatus = (dt) => {
+        const c = checkIns[dt]; if (!c) return 0;
+        return [c.a,c.b,c.c].filter(Boolean).length;
+      };
+      const hasRec = (dt) => recMeta[dt] && Object.keys(recMeta[dt]).length > 0;
+
+      // Stats computation
+      const totalDays = Object.keys(checkIns).filter(d => { const c = checkIns[d]; return c && (c.a||c.b||c.c); }).length;
+      const totalMods = Object.values(checkIns).reduce((s,c) => s+[c.a,c.b,c.c].filter(Boolean).length, 0);
+      const totalRecSecs = Object.values(recMeta).reduce((s,day) => s + Object.values(day).reduce((ss,r) => ss+(r.duration||0), 0), 0);
+      const streak = calcStreak(checkIns);
+
+      const modRate = (k) => {
+        const withData = Object.keys(checkIns);
+        if (!withData.length) return 0;
+        return Math.round(withData.filter(d => checkIns[d]?.[k]).length / Math.max(totalDays,1) * 100);
+      };
+
+      // Dates with recordings for "Records" tab
+      const recDates = Object.keys(recMeta).filter(d => Object.keys(recMeta[d]).length > 0).sort((a,b) => b.localeCompare(a));
+
+      const firstDow = new Date(days[0]+'T00:00:00').getDay();
+      const allContent = load(STORAGE.CONTENT, {});
+      const selContent = selDate ? allContent[selDate] : null;
+      const selCi = selDate ? (checkIns[selDate] || {}) : {};
+      const selRec = selDate ? (recMeta[selDate] || {}) : {};
+
+      // Compare dates - dates that have transcripts
+      const transcriptDates = Object.entries(recMeta)
+        .filter(([,day]) => Object.values(day).some(r => r.transcript))
+        .map(([d]) => d).sort((a,b) => b.localeCompare(a));
+
+      return (
+        <div className="px-4 pt-5 pb-28">
+          <h2 className="text-[20px] font-bold text-gray-800 mb-4">训练记录</h2>
+
+          {/* Sub-tab nav */}
+          <div className="flex gap-1 bg-gray-100 rounded-xl p-1 mb-5">
+            {[['stats','📊 统计'],['calendar','📅 日历'],['records','📝 记录'],['compare','⚖️ 对比']].map(([k,l])=>(
+              <button key={k} onClick={()=>{setSubTab(k);setSelDate(null);}}
+                className={`flex-1 text-[12px] py-1.5 rounded-lg font-medium transition-all ${subTab===k ? 'bg-white text-gray-800 shadow-sm' : 'text-gray-400'}`}>
+                {l}
+              </button>
+            ))}
+          </div>
+
+          {/* ── STATS ── */}
+          {subTab === 'stats' && (
+            <div className="fade-in">
+              <div className="grid grid-cols-2 gap-3 mb-4">
+                {[
+                  {label:'累计打卡',value:totalDays,unit:'天',color:'#0d9488'},
+                  {label:'当前连续',value:streak,unit:'天',color:'#f59e0b'},
+                  {label:'完成模块',value:totalMods,unit:'个',color:'#2563eb'},
+                  {label:'累计录音',value:Math.round(totalRecSecs/60),unit:'分钟',color:'#7c3aed'},
+                ].map(({label,value,unit,color})=>(
+                  <div key={label} className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 text-center">
+                    <p className="text-[26px] font-black" style={{color}}>{value}<span className="text-[14px] font-medium text-gray-400 ml-0.5">{unit}</span></p>
+                    <p className="text-[12px] text-gray-400">{label}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4">
+                <p className="font-semibold text-gray-700 text-[14px] mb-3">各模块完成率</p>
+                {[['a','朗读训练','#0d9488'],['b','故事复述','#2563eb'],['c','话题表达','#7c3aed']].map(([k,l,c])=>(
+                  <div key={k} className="mb-3">
+                    <div className="flex justify-between text-[12px] mb-1">
+                      <span className="text-gray-600">{l}</span>
+                      <span style={{color:c}} className="font-semibold">{modRate(k)}%</span>
+                    </div>
+                    <div className="bg-gray-100 rounded-full h-1.5 overflow-hidden">
+                      <div className="h-1.5 rounded-full transition-all duration-700" style={{width:`${modRate(k)}%`,background:c}} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* ── CALENDAR ── */}
+          {subTab === 'calendar' && (
+            <div className="fade-in">
+              <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 mb-3">
+                <div className="grid grid-cols-7 gap-1 mb-1">
+                  {['日','一','二','三','四','五','六'].map(d=><div key={d} className="text-center text-gray-400 text-[11px] py-1 font-medium">{d}</div>)}
+                </div>
+                <div className="grid grid-cols-7 gap-1">
+                  {Array.from({length:firstDow}).map((_,i)=><div key={'e'+i}/>)}
+                  {days.map(dt=>{
+                    const st = ciStatus(dt);
+                    const isToday = dt === today;
+                    const isSel = dt === selDate;
+                    const rec = hasRec(dt);
+                    let bg, color;
+                    if (st===3) { bg='#059669'; color='white'; }
+                    else if (st===2) { bg='#6ee7b7'; color='#064e3b'; }
+                    else if (st===1) { bg='#d1fae5'; color='#065f46'; }
+                    else if (isToday) { bg='#f3f4f6'; color='#374151'; }
+                    else { bg='#fafafa'; color='#d1d5db'; }
+                    return (
+                      <button key={dt} onClick={()=>setSelDate(isSel?null:dt)}
+                        className="aspect-square rounded-lg flex flex-col items-center justify-center text-[11px] transition-all relative"
+                        style={{background:bg,color,fontWeight:isToday?700:500,boxShadow:isSel?'0 0 0 2px #059669':'none'}}>
+                        {new Date(dt+'T00:00:00').getDate()}
+                        {rec && <span className="absolute bottom-0.5 w-1 h-1 rounded-full bg-purple-400" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="flex justify-center gap-4 mb-4 text-[11px] text-gray-400">
+                <span className="flex items-center gap-1"><span className="w-3 h-3 rounded inline-block bg-green-600"/>全部完成</span>
+                <span className="flex items-center gap-1"><span className="w-3 h-3 rounded inline-block bg-green-200"/>部分完成</span>
+                <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full inline-block bg-purple-400"/>有录音</span>
+              </div>
+
+              {selDate && (
+                <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 fade-in">
+                  <h3 className="font-bold text-gray-700 text-[14px] mb-3">{fmtDate(selDate)}</h3>
+                  <div className="grid grid-cols-3 gap-2 mb-4">
+                    {[['a','朗读'],['b','复述'],['c','话题']].map(([k,l])=>(
+                      <div key={k} className="text-center py-2 rounded-lg text-[12px] font-medium"
+                        style={selCi[k] ? {background:'#ecfdf5',color:'#065f46'} : {background:'#f9fafb',color:'#9ca3af'}}>
+                        {selCi[k]?'✓ ':'○ '}{l}{selRec[k]?'🎙':''}
+                      </div>
+                    ))}
+                  </div>
+                  {selContent ? (
+                    <div className="space-y-2.5">
+                      {[['moduleA','朗读','#0d9488',selContent.moduleA?.title?`《${selContent.moduleA.title}》`:'—'],
+                        ['moduleB','故事','#2563eb',selContent.moduleB?.title?`《${selContent.moduleB.title}》`:'—'],
+                        ['moduleC','话题','#7c3aed',selContent.moduleC?.topic||'—']
+                      ].map(([key,label,color,title])=>(
+                        <div key={key} className="flex items-start gap-2.5 pl-3 py-1 border-l-2" style={{borderColor:color}}>
+                          <div><p className="text-[11px] font-medium text-gray-400">{label}</p><p className="text-[13px] text-gray-800">{title}</p></div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : <p className="text-center text-gray-300 text-[13px] py-3">该日无内容记录</p>}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ── RECORDS ── */}
+          {subTab === 'records' && (
+            <div className="fade-in">
+              {recDates.length === 0 ? (
+                <div className="text-center py-12">
+                  <div className="text-[48px] mb-3">🎙</div>
+                  <p className="text-gray-400 text-[14px]">还没有录音记录</p>
+                  <p className="text-gray-300 text-[12px] mt-1">在每日训练的模块下方可以录音</p>
+                </div>
+              ) : (
+                recDates.map(dt => {
+                  const dayMeta = recMeta[dt] || {};
+                  const dayContent = allContent[dt];
+                  const dayCi = checkIns[dt] || {};
+                  return (
+                    <DayRecordCard key={dt} date={dt} dayMeta={dayMeta} dayContent={dayContent} dayCi={dayCi}
+                      isSelected={selDate===dt} onSelect={()=>setSelDate(selDate===dt?null:dt)} />
+                  );
+                })
+              )}
+            </div>
+          )}
+
+          {/* ── COMPARE ── */}
+          {subTab === 'compare' && (
+            <div className="fade-in">
+              {transcriptDates.length < 2 ? (
+                <div className="text-center py-10">
+                  <div className="text-[48px] mb-3">⚖️</div>
+                  <p className="text-gray-400 text-[14px]">需要至少 2 天有转写记录才能对比</p>
+                  <p className="text-gray-300 text-[12px] mt-1">录音后语音转写的文字会保存在这里</p>
+                </div>
+              ) : (
+                <div>
+                  <p className="text-[13px] text-gray-500 mb-3">选择两天的训练记录进行对比，感受表达力的成长：</p>
+                  <div className="grid grid-cols-2 gap-3 mb-4">
+                    {[['第一天', compareA, setCompareA], ['第二天', compareB, setCompareB]].map(([label, val, setter])=>(
+                      <div key={label}>
+                        <p className="text-[12px] text-gray-400 mb-1.5">{label}</p>
+                        <select value={val} onChange={e=>setter(e.target.value)}
+                          className="w-full border border-gray-200 rounded-xl px-3 py-2 text-[13px] bg-white focus:outline-none focus:ring-2 focus:ring-teal-300">
+                          <option value="">选择日期</option>
+                          {transcriptDates.map(d=><option key={d} value={d}>{d.slice(5)}</option>)}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+                  {compareA && compareB && compareA !== compareB && (
+                    <CompareView dateA={compareA} dateB={compareB} recMeta={recMeta} />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function DayRecordCard({ date, dayMeta, dayContent, dayCi, isSelected, onSelect }) {
+      const modLabels = { a:'朗读', b:'复述', c:'话题' };
+      const modTitles = {
+        a: dayContent?.moduleA?.title ? `《${dayContent.moduleA.title}》` : '',
+        b: dayContent?.moduleB?.title ? `《${dayContent.moduleB.title}》` : '',
+        c: dayContent?.moduleC?.topic || '',
+      };
+      return (
+        <div className="bg-white rounded-2xl border border-gray-100 shadow-sm mb-3">
+          <button onClick={onSelect} className="w-full flex items-center justify-between p-4 text-left">
+            <div>
+              <p className="text-[14px] font-semibold text-gray-700">{date.slice(5).replace('-','月') + '日'}</p>
+              <p className="text-[12px] text-gray-400 mt-0.5">{Object.keys(dayMeta).length} 段录音 · {Object.keys(dayMeta).map(k=>modLabels[k]).join('、')}</p>
+            </div>
+            {isSelected ? <Ic.Up /> : <Ic.Down />}
+          </button>
+          {isSelected && (
+            <div className="px-4 pb-4 space-y-3 fade-in">
+              {['a','b','c'].map(k => {
+                const m = dayMeta[k];
+                if (!m) return null;
+                return (
+                  <div key={k} className="border border-gray-100 rounded-xl p-3">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-[12px] font-semibold text-gray-600">{modLabels[k]}  {modTitles[k] && <span className="font-normal text-gray-400">{modTitles[k]}</span>}</span>
+                      <span className="text-[11px] text-gray-400">{fmtSecs(m.duration)}</span>
+                    </div>
+                    <PlaybackButton recId={m.id} />
+                    {m.transcript && (
+                      <div className="mt-2 bg-gray-50 rounded-lg p-2">
+                        <p className="text-[11px] text-gray-400 mb-1">转写文字</p>
+                        <p className="text-[12px] text-gray-600 leading-relaxed">{m.transcript}</p>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function PlaybackButton({ recId }) {
+      const [url, setUrl] = useState(null);
+      const load_ = async () => {
+        if (url) return;
+        try { const r = await DB.get(recId); if (r?.blob) setUrl(URL.createObjectURL(r.blob)); } catch {}
+      };
+      return !url
+        ? <button onClick={load_} className="text-[13px] text-teal-600 hover:underline">▶ 加载录音</button>
+        : <audio controls src={url} className="w-full" style={{height:'32px'}} />;
+    }
+
+    function CompareView({ dateA, dateB, recMeta }) {
+      const modLabels = { a:'朗读', b:'复述', c:'话题' };
+      const getTranscripts = (dt) => {
+        const dayMeta = recMeta[dt] || {};
+        return Object.entries(dayMeta).filter(([,m])=>m.transcript).map(([k,m])=>({k,label:modLabels[k],text:m.transcript}));
+      };
+      const taA = getTranscripts(dateA);
+      const taB = getTranscripts(dateB);
+      const allMods = [...new Set([...taA.map(t=>t.k),...taB.map(t=>t.k)])];
+
+      return (
+        <div className="fade-in">
+          {allMods.map(mod=>{
+            const a = taA.find(t=>t.k===mod);
+            const b = taB.find(t=>t.k===mod);
+            if (!a && !b) return null;
+            return (
+              <div key={mod} className="bg-white rounded-2xl border border-gray-100 shadow-sm mb-3 p-4">
+                <p className="font-semibold text-gray-700 text-[13px] mb-3">{modLabels[mod]}</p>
+                <div className="grid grid-cols-2 gap-3">
+                  {[[dateA,a],[dateB,b]].map(([dt,t])=>(
+                    <div key={dt}>
+                      <p className="text-[11px] text-gray-400 mb-1">{dt.slice(5).replace('-','月')+'日'}</p>
+                      <div className="bg-gray-50 rounded-lg p-2 min-h-16">
+                        <p className="text-[12px] text-gray-600 leading-relaxed">{t?.text || <span className="text-gray-300">无记录</span>}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+
+    // ═══════════════════════════════════════════
+    //  SETTINGS PAGE
+    // ═══════════════════════════════════════════
+    function SettingsPage() {
+      const [cfg, setCfg] = useState(() => load(STORAGE.SETTINGS, DEFAULT_SETTINGS));
+      const [showKey, setShowKey] = useState(false);
+      const [saved, setSaved] = useState(false);
+      const [notif, setNotif] = useState(() => typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
+      const [emailStatus, setEmailStatus] = useState('');
+      const [showEjGuide, setShowEjGuide] = useState(false);
+
+      const doSave = () => { save(STORAGE.SETTINGS, cfg); setSaved(true); setTimeout(()=>setSaved(false), 2000); };
+
+      const reqNotif = async () => {
+        if (typeof Notification === 'undefined') return;
+        const p = await Notification.requestPermission(); setNotif(p);
+        if (p==='granted') new Notification('每日口才训练 📖', { body: '通知权限已开启！' });
+      };
+
+      const testEmail = async () => {
+        setEmailStatus('sending');
+        save(STORAGE.SETTINGS, cfg);
+        try {
+          await sendReminderEmail(cfg, calcStreak(load(STORAGE.CHECKINS, {})), load(STORAGE.CONTENT, {})[getToday()]);
+          setEmailStatus('ok');
+        } catch(e) { setEmailStatus('err:' + e.message); }
+      };
+
+      const exportData = async () => {
+        const data = {
+          checkins: load(STORAGE.CHECKINS, {}),
+          content: load(STORAGE.CONTENT, {}),
+          recMeta: load(STORAGE.REC_META, {}),
+          exportedAt: new Date().toISOString(),
+          note: 'API Key 已隐去',
+        };
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a'); a.href=url; a.download=`口才训练记录_${getToday()}.json`; a.click();
+        URL.revokeObjectURL(url);
+      };
+
+      const doClear = () => {
+        if (confirm('确定清除所有本地数据？\n包括打卡记录、历史内容、录音文件，此操作无法撤销。')) {
+          Object.values(STORAGE).forEach(k=>localStorage.removeItem(k));
+          indexedDB.deleteDatabase('oqt_db');
+          location.reload();
+        }
+      };
+
+      const ejCfg = cfg.emailJs || { publicKey:'', serviceId:'', templateId:'' };
+      const setEj = (k,v) => setCfg({...cfg, emailJs:{...ejCfg,[k]:v}});
+
+      return (
+        <div className="px-4 pt-5 pb-28">
+          <h2 className="text-[20px] font-bold text-gray-800 mb-5">设置</h2>
+
+          {/* API Key */}
+          <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 mb-4">
+            <h3 className="font-semibold text-gray-700 text-[14px] mb-3">🔑 DeepSeek API Key</h3>
+            <div className="relative">
+              <input type={showKey?'text':'password'} value={cfg.apiKey||''} onChange={e=>setCfg({...cfg,apiKey:e.target.value})}
+                placeholder="sk-..." className="w-full border border-gray-200 rounded-xl px-3 py-2.5 text-[13px] pr-10 bg-gray-50 focus:outline-none focus:ring-2 focus:ring-teal-300" />
+              <button onClick={()=>setShowKey(v=>!v)} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400">{showKey?<Ic.EyeOff />:<Ic.Eye />}</button>
+            </div>
+            <p className="text-gray-400 text-[11px] mt-2">Key 仅保存在本设备浏览器，不会上传至任何服务器</p>
+          </div>
+
+          {/* Browser reminder */}
+          <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 mb-4">
+            <h3 className="font-semibold text-gray-700 text-[14px] mb-3 flex items-center gap-1.5"><Ic.Bell /> 浏览器提醒</h3>
+            <div className="flex items-center justify-between mb-3">
+              <span className="text-[13px] text-gray-600">开启提醒</span>
+              <button onClick={()=>setCfg({...cfg,reminderEnabled:!cfg.reminderEnabled})}
+                className={`w-11 h-6 rounded-full transition-colors relative ${cfg.reminderEnabled?'bg-teal-500':'bg-gray-200'}`}>
+                <span className={`absolute top-1 w-4 h-4 bg-white rounded-full shadow-sm transition-all ${cfg.reminderEnabled?'left-6':'left-1'}`} />
+              </button>
+            </div>
+            <div className="flex items-center gap-3 mb-3">
+              <span className="text-[13px] text-gray-600">提醒时间</span>
+              <input type="time" value={cfg.reminderTime||'07:00'} onChange={e=>setCfg({...cfg,reminderTime:e.target.value})}
+                className="border border-gray-200 rounded-lg px-3 py-1.5 text-[13px] bg-gray-50 focus:outline-none focus:ring-2 focus:ring-teal-300" />
+            </div>
+            {notif!=='granted' && notif!=='unsupported' && (
+              <button onClick={reqNotif} className="w-full bg-teal-50 text-teal-700 border border-teal-200 rounded-xl py-2 text-[13px] font-medium hover:bg-teal-100 transition-colors">授权浏览器通知权限</button>
+            )}
+            {notif==='granted' && <p className="text-green-600 text-[12px] flex items-center gap-1"><Ic.Check /> 通知权限已开启</p>}
+            {notif==='denied' && <p className="text-red-500 text-[12px]">通知已被拒绝，请在浏览器地址栏手动开启</p>}
+            <p className="text-gray-300 text-[11px] mt-2">注：需保持本页面在浏览器中打开才能收到提醒</p>
+          </div>
+
+          {/* EmailJS */}
+          <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 mb-4">
+            <h3 className="font-semibold text-gray-700 text-[14px] mb-1 flex items-center gap-1.5"><Ic.Mail /> 邮件每日提醒</h3>
+            <p className="text-gray-400 text-[12px] mb-3">使用 EmailJS 免费服务，即使浏览器关闭也能收到邮件 <span className="text-teal-600">（需提前在电脑打开页面触发）</span></p>
+
+            <div className="mb-3">
+              <label className="text-[12px] text-gray-500 mb-1 block">收件邮箱</label>
+              <input type="email" value={cfg.email||''} onChange={e=>setCfg({...cfg,email:e.target.value})}
+                placeholder="your@email.com"
+                className="w-full border border-gray-200 rounded-xl px-3 py-2 text-[13px] bg-gray-50 focus:outline-none focus:ring-2 focus:ring-teal-300" />
+            </div>
+            {['publicKey','serviceId','templateId'].map(k=>(
+              <div key={k} className="mb-3">
+                <label className="text-[12px] text-gray-500 mb-1 block">EmailJS {k==='publicKey'?'Public Key':k==='serviceId'?'Service ID':'Template ID'}</label>
+                <input value={ejCfg[k]||''} onChange={e=>setEj(k,e.target.value)} placeholder={k==='publicKey'?'aBcDeFgHiJ...':k==='serviceId'?'service_xxxxxx':'template_xxxxxx'}
+                  className="w-full border border-gray-200 rounded-xl px-3 py-2 text-[13px] bg-gray-50 focus:outline-none focus:ring-2 focus:ring-teal-300" />
+              </div>
+            ))}
+
+            <button onClick={()=>setShowEjGuide(v=>!v)} className="text-teal-600 text-[12px] mb-3 flex items-center gap-1">
+              {showEjGuide?'▲':'▼'} 如何获取 EmailJS 配置参数？
+            </button>
+            {showEjGuide && (
+              <div className="bg-blue-50 rounded-xl p-3 mb-3 text-[12px] text-blue-800 space-y-1.5 leading-relaxed">
+                <p>1. 访问 <span className="font-mono">emailjs.com</span> 免费注册账号</p>
+                <p>2. 【Email Services】→ 添加你的邮箱（Gmail/QQ邮箱均可），获得 <strong>Service ID</strong></p>
+                <p>3. 【Email Templates】→ 新建模板，在模板中使用以下变量：<br/>
+                   <span className="font-mono bg-blue-100 px-1 rounded">{"{{to_email}} {{streak}} {{date}} {{title_a}} {{title_b}} {{title_c}} {{app_link}}"}</span></p>
+                <p>4. 模板保存后获得 <strong>Template ID</strong></p>
+                <p>5. 右上角头像 → Account → <strong>Public Key</strong></p>
+              </div>
+            )}
+
+            <button onClick={testEmail} disabled={emailStatus==='sending'}
+              className={`w-full py-2 rounded-xl text-[13px] font-medium border transition-all ${emailStatus==='ok'?'bg-green-50 text-green-700 border-green-200':emailStatus.startsWith('err')?'bg-red-50 text-red-600 border-red-200':'bg-teal-50 text-teal-700 border-teal-200 hover:bg-teal-100'}`}>
+              {emailStatus==='sending'?'发送中…':emailStatus==='ok'?'✓ 测试邮件已发送':'发送测试邮件'}
+            </button>
+            {emailStatus.startsWith('err') && (
+              <p className="mt-2 text-[11px] text-red-500 bg-red-50 rounded-lg p-2 break-all">
+                ✗ {emailStatus.slice(4) || '发送失败，请检查 Service ID / Template ID / Public Key 是否正确'}
+              </p>
+            )}
+          </div>
+
+          {/* Save */}
+          <button onClick={doSave} className={`w-full py-3 rounded-2xl font-semibold text-[14px] mb-4 transition-all text-white active:scale-95 ${saved?'bg-emerald-500':'bg-teal-600 hover:bg-teal-700'}`}>
+            {saved ? '✓ 设置已保存' : '保存设置'}
+          </button>
+
+          {/* Export */}
+          <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 mb-4">
+            <h3 className="font-semibold text-gray-700 text-[14px] mb-2 flex items-center gap-1.5"><Ic.Download /> 数据导出</h3>
+            <p className="text-gray-400 text-[12px] mb-3">导出打卡记录、训练内容、录音文字（不含音频文件本身）</p>
+            <button onClick={exportData} className="w-full bg-gray-50 text-gray-700 border border-gray-200 rounded-xl py-2 text-[13px] font-medium hover:bg-gray-100 transition-colors flex items-center justify-center gap-2">
+              <Ic.Download /> 导出为 JSON 文件
+            </button>
+          </div>
+
+          {/* Danger */}
+          <div className="bg-red-50 rounded-2xl border border-red-100 p-4 mb-6">
+            <p className="text-red-700 font-semibold text-[13px] mb-2">⚠️ 危险操作</p>
+            <button onClick={doClear} className="text-red-500 text-[13px] hover:text-red-700 transition-colors">清除全部本地数据（含录音文件）</button>
+          </div>
+
+          <div className="text-center text-gray-300 text-[11px] space-y-1">
+            <p>每日口才训练助手 v2.0</p>
+            <p>数据存储于本地浏览器 · 无需注册 · 无广告</p>
+          </div>
+        </div>
+      );
+    }
+
+    // ═══════════════════════════════════════════
+    //  BOTTOM NAV
+    // ═══════════════════════════════════════════
+    function BottomNav({ tab, setTab }) {
+      const items = [['home','今日训练',<Ic.Home />],['history','训练记录',<Ic.Cal />],['settings','设置',<Ic.Gear />]];
+      return (
+        <div className="fixed bottom-0 left-0 right-0 max-w-md mx-auto bg-white/95 backdrop-blur-sm border-t border-gray-100 flex"
+          style={{ paddingBottom:'env(safe-area-inset-bottom, 0px)' }}>
+          {items.map(([k,l,ic])=>(
+            <button key={k} onClick={()=>setTab(k)}
+              className={`flex-1 flex flex-col items-center py-2.5 gap-0.5 text-[11px] font-medium transition-colors ${tab===k?'text-teal-600':'text-gray-400'}`}>
+              {ic}{l}
+              {tab===k && <span className="w-1 h-1 rounded-full bg-teal-500 mt-0.5" />}
+            </button>
+          ))}
+        </div>
+      );
+    }
+
+    // ═══════════════════════════════════════════
+    //  APP ROOT
+    // ═══════════════════════════════════════════
+    function App() {
+      const [tab, setTab] = useState('home');
+      const [checkIns, setCheckIns] = useState(() => load(STORAGE.CHECKINS, {}));
+      const streak = calcStreak(checkIns);
+
+      useEffect(() => {
+        const tick = async () => {
+          const s = load(STORAGE.SETTINGS, DEFAULT_SETTINGS);
+          const [h, m] = (s.reminderTime || '07:00').split(':').map(Number);
+          const now = new Date();
+          if (now.getHours() !== h || now.getMinutes() !== m) return;
+
+          const today = getToday();
+          const emailSent = load(STORAGE.EMAIL_SENT, {});
+
+          // Browser notification
+          if (s.reminderEnabled && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            const ci = load(STORAGE.CHECKINS, {})[today] || {};
+            if (!ci.a && !ci.b && !ci.c)
+              new Notification('📖 每日口才训练', { body: '今天的训练材料等你来练习！坚持就是进步 💪' });
+          }
+
+          // Email notification (once per day)
+          if (!emailSent[today] && s.email && s.emailJs?.publicKey) {
+            try {
+              const content = load(STORAGE.CONTENT, {})[today];
+              await sendReminderEmail(s, calcStreak(load(STORAGE.CHECKINS, {})), content);
+              emailSent[today] = true;
+              save(STORAGE.EMAIL_SENT, emailSent);
+            } catch {}
+          }
+        };
+        const t = setInterval(tick, 60000);
+        return () => clearInterval(t);
+      }, []);
+
+      return (
+        <div className="min-h-screen max-w-md mx-auto" style={{background:'#f3f4f6'}}>
+          {tab === 'home'     && <HomePage checkIns={checkIns} setCheckIns={setCheckIns} streak={streak} />}
+          {tab === 'history'  && <HistoryPage checkIns={checkIns} />}
+          {tab === 'settings' && <SettingsPage />}
+          <BottomNav tab={tab} setTab={setTab} />
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
